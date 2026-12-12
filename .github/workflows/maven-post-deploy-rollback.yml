@@ -51,8 +51,8 @@ jobs:
           FAILURE_COUNT=0
           FAILURE_THRESHOLD=3
           for i in $(seq 1 "$MAX_CHECKS"); do
-            HTTP_CODE=$(curl -s -L -o /dev/null -m 15 -w "%{http_code}" "$URL" 2>/dev/null || echo "000")
-            if [ "$HTTP_CODE" = "200" ]; then
+            HTTP_CODE=$(curl -s -L -o /dev/null -m 15 -w "%{http_code}" "$URL" 2>/dev/null || true)
+            if [ "${HTTP_CODE:-000}" = "200" ]; then
               echo "[$i/$MAX_CHECKS] OK HTTP $HTTP_CODE"
               FAILURE_COUNT=0
             else
