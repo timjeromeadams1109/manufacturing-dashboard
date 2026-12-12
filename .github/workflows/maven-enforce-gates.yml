@@ -6,64 +6,41 @@ on:
     types: [opened, synchronize, reopened]
 
 permissions:
+  contents: read
   pull-requests: write
   checks: write
   statuses: write
 
 jobs:
+  # Install, lint, type check, build and tests are defined once, in ci.yml.
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   tests:
     name: Run Tests
+    needs: [ci]
+    # always(): a skipped check counts as passing, so this must run and fail.
+    if: always()
     runs-on: ubuntu-latest
-    continue-on-error: false
+    permissions: {}
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
+      - name: Require CI success
+        env:
+          CI_RESULT: ${{ needs.ci.result }}
         run: |
-          if [ -f "bun.lockb" ]; then
-            bun install
-          else
-            npm install
-          fi
-
-      - name: Run linting
-        run: |
-          if [ -f "package.json" ] && grep -q '"lint"' package.json; then
-            bun run lint || npm run lint
-          else
-            echo "No lint script found"
-          fi
-        continue-on-error: true
-
-      - name: Run type checking
-        run: |
-          if [ -f "tsconfig.json" ]; then
-            bun exec tsc --noEmit || npx tsc --noEmit
-          fi
-        continue-on-error: true
-
-      - name: Run tests
-        run: |
-          if [ -f "package.json" ] && grep -q '"test"' package.json; then
-            bun run test || npm test
-          else
-            echo "No test script found — skipping"
-          fi
-        continue-on-error: false
+          echo "CI result: $CI_RESULT"
+          [ "$CI_RESULT" = "success" ]
 
   security:
     name: Security Scan
     runs-on: ubuntu-latest
     continue-on-error: false
+    permissions:
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
@@ -87,13 +64,23 @@ jobs:
 
           echo "✓ No obvious hardcoded secrets found"
 
-      - name: Dependency vulnerability scan
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Dependency vulnerability scan (frontend and backend, fails on high)
+        if: always()
         run: |
-          echo "Scanning dependencies for vulnerabilities..."
-          if [ -f "package.json" ]; then
-            npm audit --audit-level=moderate || true
-          fi
-          echo "✓ Dependency scan complete"
+          status=0
+          for dir in frontend backend; do
+            echo "::group::npm audit $dir"
+            if ! (cd "$dir" && npm audit --package-lock-only --audit-level=high); then
+              echo "::error title=Dependency audit::$dir has high or critical advisories, or the audit could not run"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
 
   gates:
     name: Enforce Quality Gates
