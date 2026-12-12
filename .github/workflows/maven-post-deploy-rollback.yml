@@ -4,13 +4,21 @@ name: Post-Deploy Health Check and Rollback Proposal
 # On a failed health check it pushes a NEW branch revert/<sha7> that reverts the
 # DEPLOYED commit (from the deployment payload) and opens a pull request for a
 # human to merge. If that cannot be done cleanly it opens an issue instead.
+#
+# Repo setting note: "Allow GitHub Actions to create and approve pull requests"
+# is OFF on this repo. Until a human turns it on, the PR step fails and the
+# fallback runs: the revert/<sha7> branch is pushed AND an issue is opened that
+# names the branch, so a person can open the PR by hand. PRs opened with
+# GITHUB_TOKEN do not trigger other workflows, so CI will not run on them either.
+#
+# Health states: passed, failed, unknown. Only "failed" proposes a revert.
+# A 401/403 (for example a held build behind Vercel Authentication) is "unknown":
+# the build could not be checked, which is not evidence that it is broken.
 on:
   deployment_status
 
-permissions:
-  contents: write        # push the revert branch only; branch protection still guards main
-  pull-requests: write   # open the revert PR
-  issues: write          # fallback alert
+# No default token access. Each job declares what it needs.
+permissions: {}
 
 concurrency:
   group: post-deploy-${{ github.event.deployment.sha }}
@@ -21,6 +29,7 @@ jobs:
     name: Monitor Deployment Health
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions: {}          # health check only calls a public URL, no token use
     # Production deployments only: a failing preview must never produce a revert.
     if: github.event.deployment_status.state == 'success' && github.event.deployment.environment == 'Production'
     outputs:
@@ -52,6 +61,11 @@ jobs:
           FAILURE_THRESHOLD=3
           for i in $(seq 1 "$MAX_CHECKS"); do
             HTTP_CODE=$(curl -s -L -o /dev/null -m 15 -w "%{http_code}" "$URL" 2>/dev/null || true)
+            if [ "${HTTP_CODE:-000}" = "401" ] || [ "${HTTP_CODE:-000}" = "403" ]; then
+              echo "[$i/$MAX_CHECKS] HTTP $HTTP_CODE: URL is access-protected (e.g. Vercel Authentication on a held build). Health unknown; no revert will be proposed."
+              echo "health=unknown" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             if [ "${HTTP_CODE:-000}" = "200" ]; then
               echo "[$i/$MAX_CHECKS] OK HTTP $HTTP_CODE"
               FAILURE_COUNT=0
@@ -76,6 +90,13 @@ jobs:
     if: needs.health-check.outputs.health == 'failed'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Only this job writes. Safety comes from the code below, which pushes only
+    # a new revert/<sha7> branch and never main. Branch protection on main is
+    # weak (no required checks or reviews), so it is NOT relied on here.
+    permissions:
+      contents: write        # push the revert branch
+      pull-requests: write   # open the revert PR
+      issues: write          # fallback alert
     env:
       GH_TOKEN: ${{ github.token }}
       DEPLOY_SHA: ${{ github.event.deployment.sha }}
