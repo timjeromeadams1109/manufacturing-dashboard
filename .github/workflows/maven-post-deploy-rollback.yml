@@ -1,100 +1,127 @@
-name: Post-Deploy Health Check & Auto-Rollback
+name: Post-Deploy Health Check and Rollback Proposal
 
+# Safety design (OPS-RISK-006): this workflow NEVER pushes to main.
+# On a failed health check it pushes a NEW branch revert/<sha7> that reverts the
+# DEPLOYED commit (from the deployment payload) and opens a pull request for a
+# human to merge. If that cannot be done cleanly it opens an issue instead.
 on:
   deployment_status
 
 permissions:
-  contents: write
-  deployments: write
+  contents: write        # push the revert branch only; branch protection still guards main
+  pull-requests: write   # open the revert PR
+  issues: write          # fallback alert
+
+concurrency:
+  group: post-deploy-${{ github.event.deployment.sha }}
+  cancel-in-progress: false
 
 jobs:
   health-check:
     name: Monitor Deployment Health
     runs-on: ubuntu-latest
-    if: github.event.deployment_status.state == 'success'
-
+    timeout-minutes: 15
+    # Production deployments only: a failing preview must never produce a revert.
+    if: github.event.deployment_status.state == 'success' && github.event.deployment.environment == 'Production'
+    outputs:
+      health: ${{ steps.health-check.outputs.health }}
+      url: ${{ steps.deploy-url.outputs.url }}
+    env:
+      DEPLOY_SHA: ${{ github.event.deployment.sha }}
+      ENV_URL: ${{ github.event.deployment_status.environment_url }}
+      REPO_NAME: ${{ github.event.repository.name }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-
       - name: Get deployment URL
         id: deploy-url
         run: |
-          # Extract Vercel preview URL or production domain from deployment
-          DEPLOY_URL="${{ github.event.deployment.environment_url }}"
+          DEPLOY_URL="$ENV_URL"
           if [ -z "$DEPLOY_URL" ]; then
-            # Fallback: use production domain
-            DEPLOY_URL="https://${{ github.event.repository.name }}.vercel.app"
+            DEPLOY_URL="https://${REPO_NAME}.vercel.app"
           fi
-          echo "url=$DEPLOY_URL" >> $GITHUB_OUTPUT
-          echo "Deployment URL: $DEPLOY_URL"
+          echo "url=$DEPLOY_URL" >> "$GITHUB_OUTPUT"
+          echo "Deployment URL: $DEPLOY_URL (commit $DEPLOY_SHA)"
 
-      - name: Get previous commit
-        id: prev-commit
-        run: |
-          PREV_COMMIT=$(git rev-parse HEAD~1)
-          echo "commit=$PREV_COMMIT" >> $GITHUB_OUTPUT
-          echo "Previous commit: $PREV_COMMIT"
-
-      - name: Monitor health (5 minutes)
+      - name: Monitor health (about 5 minutes)
         id: health-check
+        env:
+          URL: ${{ steps.deploy-url.outputs.url }}
         run: |
-          echo "Starting 5-minute health check..."
-
           CHECK_INTERVAL=10
           MAX_CHECKS=30
           FAILURE_COUNT=0
           FAILURE_THRESHOLD=3
-
-          for i in $(seq 1 $MAX_CHECKS); do
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" "${{ steps.deploy-url.outputs.url }}" 2>/dev/null || echo "000")
-
+          for i in $(seq 1 "$MAX_CHECKS"); do
+            HTTP_CODE=$(curl -s -L -o /dev/null -m 15 -w "%{http_code}" "$URL" 2>/dev/null || echo "000")
             if [ "$HTTP_CODE" = "200" ]; then
-              echo "[$i/$MAX_CHECKS] ✓ HTTP $HTTP_CODE"
+              echo "[$i/$MAX_CHECKS] OK HTTP $HTTP_CODE"
               FAILURE_COUNT=0
             else
-              echo "[$i/$MAX_CHECKS] ✗ HTTP $HTTP_CODE"
-              ((FAILURE_COUNT++))
-
-              if [ $FAILURE_COUNT -ge $FAILURE_THRESHOLD ]; then
-                echo "HEALTH_STATUS=FAILED" >> $GITHUB_OUTPUT
-                exit 1
+              echo "[$i/$MAX_CHECKS] FAIL HTTP $HTTP_CODE"
+              FAILURE_COUNT=$((FAILURE_COUNT + 1))
+              if [ "$FAILURE_COUNT" -ge "$FAILURE_THRESHOLD" ]; then
+                echo "health=failed" >> "$GITHUB_OUTPUT"
+                exit 0
               fi
             fi
-
-            sleep $CHECK_INTERVAL
+            sleep "$CHECK_INTERVAL"
           done
+          echo "health=passed" >> "$GITHUB_OUTPUT"
 
-          echo "HEALTH_STATUS=PASSED" >> $GITHUB_OUTPUT
+      - name: Report
+        run: echo "Health result for $DEPLOY_SHA is ${{ steps.health-check.outputs.health }}"
 
-      - name: Rollback if health failed
-        if: failure() && steps.health-check.outcome == 'failure'
-        run: |
-          echo "❌ DEPLOYMENT FAILED — Health checks failed"
-          echo "Triggering rollback to: ${{ steps.prev-commit.outputs.commit }}"
-
-          # For Vercel, revert the commit and re-push
-          git revert --no-edit HEAD
-          git push origin main
-
-          echo "Rollback triggered — previous version re-deployed"
-
-      - name: Alert Tim on rollback
-        if: failure() && steps.health-check.outcome == 'failure'
-        uses: actions/github-script@v7
+  propose-revert:
+    name: Open revert pull request (never pushes main)
+    needs: health-check
+    if: needs.health-check.outputs.health == 'failed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEPLOY_SHA: ${{ github.event.deployment.sha }}
+      URL: ${{ needs.health-check.outputs.url }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          script: |
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `⚠️ **DEPLOYMENT ROLLBACK TRIGGERED**\n\n- Deployment: ${{ github.event.repository.name }}\n- URL: ${{ steps.deploy-url.outputs.url }}\n- Reason: Health checks failed\n- Action: Automatically rolled back to ${{ steps.prev-commit.outputs.commit }}\n\n**Next steps:**\n1. Investigate what broke\n2. Fix the issue\n3. Re-deploy\n\n*Automatic rollback by Maven*`
-            });
+          fetch-depth: 0
+          ref: main
 
-      - name: Report success
-        if: success() && steps.health-check.outcome == 'success'
+      - name: Create revert branch and pull request
         run: |
-          echo "✅ DEPLOYMENT HEALTHY"
-          echo "All post-deploy health checks passed."
-          echo "Production is stable and serving correctly."
+          set -u
+          SHORT="${DEPLOY_SHA:0:7}"
+          BRANCH="revert/${SHORT}"
+          git config user.name "maven-rollback-bot"
+          git config user.email "maven-rollback-bot@users.noreply.github.com"
+
+          alert_issue() {
+            gh issue create --repo "$REPO" \
+              --title "Production health check FAILED for ${SHORT}: manual rollback decision needed" \
+              --body "Deployed commit ${DEPLOY_SHA} did not return HTTP 200 at ${URL} for 3 consecutive checks. ${1}. No code was changed and nothing was pushed to main."
+          }
+
+          if ! git cat-file -e "${DEPLOY_SHA}^{commit}" 2>/dev/null; then
+            alert_issue "The deployed commit is not in the repository history"; exit 0
+          fi
+          PARENTS=$(git rev-list --parents -n 1 "$DEPLOY_SHA" | wc -w)
+          if [ "$PARENTS" -gt 2 ]; then
+            REVERT_ARGS="-m 1"   # merge commit: revert relative to first parent (main side)
+          else
+            REVERT_ARGS=""
+          fi
+
+          git switch -c "$BRANCH"
+          # shellcheck disable=SC2086
+          if ! git revert --no-edit $REVERT_ARGS "$DEPLOY_SHA"; then
+            git revert --abort || true
+            alert_issue "Automatic revert conflicts (main has moved on); revert by hand"; exit 0
+          fi
+          if ! git push origin "$BRANCH"; then
+            alert_issue "Could not push the revert branch"; exit 0
+          fi
+          if ! gh pr create --repo "$REPO" --base main --head "$BRANCH" \
+              --title "Revert ${SHORT}: production health check failed" \
+              --body "Automatic proposal. Commit ${DEPLOY_SHA} failed the post-deploy health check (${URL}, 3 consecutive non-200). Review and merge to roll back, or close if it recovered. This workflow never pushes to main."; then
+            alert_issue "Revert branch ${BRANCH} was pushed but the pull request could not be opened (check Settings > Actions > allow Actions to create pull requests)"
+          fi
