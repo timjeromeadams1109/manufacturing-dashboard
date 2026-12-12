@@ -1,0 +1,136 @@
+name: Maven Quality Gates — Tests + Security
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  statuses: write
+
+jobs:
+  # Install, lint, type check, build and tests are defined once, in ci.yml.
+  ci:
+    name: CI
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  tests:
+    name: Run Tests
+    needs: [ci]
+    # always(): a skipped check counts as passing, so this must run and fail.
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Require CI success
+        env:
+          CI_RESULT: ${{ needs.ci.result }}
+        run: |
+          echo "CI result: $CI_RESULT"
+          [ "$CI_RESULT" = "success" ]
+
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    continue-on-error: false
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for hardcoded secrets
+        run: |
+          echo "Scanning for hardcoded secrets..."
+
+          # Check for common secret patterns
+          if grep -r "PRIVATE_KEY\|API_KEY\|SECRET\|PASSWORD" . \
+            --include="*.ts" --include="*.js" --include="*.tsx" --include="*.jsx" \
+            --exclude-dir=node_modules --exclude-dir=.git \
+            | grep -v "process.env\|ENV\|\.env" > /tmp/secrets.txt 2>&1; then
+
+            if [ -s /tmp/secrets.txt ]; then
+              echo "⚠ WARNING: Possible hardcoded secrets found:"
+              cat /tmp/secrets.txt | head -20
+              exit 1
+            fi
+          fi
+
+          echo "✓ No obvious hardcoded secrets found"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Dependency vulnerability scan (frontend and backend, fails on high)
+        if: always()
+        run: |
+          status=0
+          for dir in frontend backend; do
+            echo "::group::npm audit $dir"
+            if ! (cd "$dir" && npm audit --package-lock-only --audit-level=high); then
+              echo "::error title=Dependency audit::$dir has high or critical advisories, or the audit could not run"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+  gates:
+    name: Enforce Quality Gates
+    needs: [tests, security]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Check test results
+        run: |
+          if [ "${{ needs.tests.result }}" != "success" ]; then
+            echo "❌ Tests FAILED — merge blocked"
+            exit 1
+          else
+            echo "✅ Tests PASSED"
+          fi
+
+      - name: Check security results
+        run: |
+          if [ "${{ needs.security.result }}" != "success" ]; then
+            echo "❌ Security scan FAILED — merge blocked"
+            exit 1
+          else
+            echo "✅ Security scan PASSED"
+          fi
+
+      - name: Post verdict
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const testsPassed = '${{ needs.tests.result }}' === 'success';
+            const securityPassed = '${{ needs.security.result }}' === 'success';
+            const allPassed = testsPassed && securityPassed;
+
+            const verdict = allPassed ? '✅ APPROVED' : '❌ BLOCKED';
+            const details = [
+              testsPassed ? '✅ Tests: PASSED' : '❌ Tests: FAILED',
+              securityPassed ? '✅ Security: PASSED' : '❌ Security: FAILED'
+            ].join('\n');
+
+            const body = `## Maven Quality Gate Verdict: ${verdict}\n\n${details}\n\n---\n*Automated enforcement by Maven. PR cannot merge until all gates pass.*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+            if (!allPassed) {
+              core.setFailed('Quality gates failed — merge blocked');
+            }
